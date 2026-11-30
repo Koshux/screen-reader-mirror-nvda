@@ -101,7 +101,10 @@ class Bridge:
 		@param parts: the spoken strings, in order.
 		Safe to call from any thread; it never blocks.
 		"""
-		parts = [part for part in parts if isinstance(part, str)]
+		# NVDA drops empty strings from a sequence before it speaks (they are in the sequence an
+		# add-on is handed, and not in what is spoken or logged). A string of one space is kept:
+		# it is what NVDA says for an empty control.
+		parts = [part for part in parts if isinstance(part, str) and part != ""]
 		if not parts:
 			return
 		message = {"type": "speech", "parts": parts}

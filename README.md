@@ -19,7 +19,7 @@ run in NVDA yet.
 python build.py
 ```
 
-This writes `dist/screenReaderMirror-0.1.1.nvda-addon`. Open that file (or use NVDA menu, Tools,
+This writes `dist/screenReaderMirror-0.1.2.nvda-addon`. Open that file (or use NVDA menu, Tools,
 Add-on Store, Install from external source) and restart NVDA when asked. Needs NVDA 2026.1 or
 later.
 

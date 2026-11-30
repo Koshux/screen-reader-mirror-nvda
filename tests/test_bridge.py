@@ -64,7 +64,8 @@ class BridgeTest(unittest.TestCase):
 		self.waitForClients(1)
 		self.bridge.say(["heading", "level 1", "Café ünï"])
 		self.bridge.say([])  # nothing spoken: not sent
-		self.bridge.say(["button", None, "Accept"])  # only strings are speech
+		self.bridge.say(["", ""])  # empty strings are not spoken by NVDA: not sent
+		self.bridge.say(["button", None, "", "Accept"])  # only strings are speech, and not empty ones
 		self.assertEqual(json.loads(response.readline()), {"type": "speech", "parts": ["heading", "level 1", "Café ünï"]})
 		self.assertEqual(json.loads(response.readline()), {"type": "speech", "parts": ["button", "Accept"]})
 		self.assertEqual(json.loads(response.readline()), {"type": "ping"})  # quiet: a ping follows
