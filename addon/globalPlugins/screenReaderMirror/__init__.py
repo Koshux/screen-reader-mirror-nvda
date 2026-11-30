@@ -89,7 +89,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				# Translators: shown after starting. {code} is the pairing code.
 				_(
 					"Pairing code: {code}\n\n"
-					"It has been copied to the clipboard. In the browser's Screen Reader Mirror side panel, "
+					"The code alone is on the clipboard; there is no need to copy it from this message. "
+					"Press OK, then in the browser's Screen Reader Mirror side panel "
 					'choose "NVDA, live", paste the code, and press Connect.\n\n'
 					"While this is on, everything NVDA says is shown in that panel on this computer, "
 					"including characters you type. Nothing is saved or sent anywhere else. "
@@ -99,6 +100,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				_("Screen Reader Mirror"),
 				wx.OK | wx.ICON_INFORMATION,
 			)
+			# Ctrl+C in a Windows message box copies its whole text. Whatever happened while the
+			# dialog was open, the clipboard holds the code alone once it closes.
+			api.copyToClip(pairing)
 		else:
 			# Translators: said after starting with the keyboard command.
 			ui.message(_("Screen Reader Mirror started. The pairing code is on the clipboard."))
