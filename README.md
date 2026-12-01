@@ -19,7 +19,7 @@ run in NVDA yet.
 python build.py
 ```
 
-This writes `dist/screenReaderMirror-0.1.2.nvda-addon`. Open that file (or use NVDA menu, Tools,
+This writes `dist/screenReaderMirror-0.1.3.nvda-addon`. Open that file (or use NVDA menu, Tools,
 Add-on Store, Install from external source) and restart NVDA when asked. Needs NVDA 2026.1 or
 later.
 
@@ -54,8 +54,10 @@ A keyboard command can be assigned in NVDA's Input Gestures dialog, under Screen
 python -m unittest discover -s tests
 ```
 
-`addon/globalPlugins/screenReaderMirror/bridge.py` uses only Python's standard library and is
-tested without NVDA. `__init__.py` is the NVDA side. The protocol is SPEC-010 of the main
+`addon/globalPlugins/screenReaderMirror/bridge.py` is tested without NVDA. It imports only
+modules that NVDA's own code uses, and a test holds it to that list: NVDA ships part of Python's
+standard library, not all of it, and the part differs between versions (NVDA 2026.1 has no
+`secrets`, which stopped 0.1.2 from loading there). `__init__.py` is the NVDA side. The protocol is SPEC-010 of the main
 project; the extension does not know whether the helper or this add-on is on the other end.
 
 ## Licence

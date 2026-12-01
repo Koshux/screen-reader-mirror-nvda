@@ -1,6 +1,7 @@
 # Tests for the local bridge. Run with: python -m unittest discover -s tests
 # Copyright (C) 2026 James Lanzon. GNU General Public License, version 2 or later.
 
+import ast
 import http.client
 import json
 import os
@@ -114,12 +115,49 @@ class BridgeTest(unittest.TestCase):
 		self.assertEqual(client.get()["parts"], ["line 50"])  # the oldest were dropped
 
 	def test_it_only_listens_on_loopback_and_writes_nothing(self):
-		self.assertEqual(self.bridge._server.server_address[0], "127.0.0.1")
+		self.assertEqual(self.bridge.address, "127.0.0.1")
 		with open(bridgeModule.__file__, encoding="utf-8") as source:
 			text = source.read()
 		code = text.split('"""', 2)[2]  # after the module's description
-		for forbidden in ("open(", "0.0.0.0", "import urllib", "import requests", "import socket", "create_connection"):
+		# No file is written, no other address is listened on, and no connection is made outward.
+		for forbidden in ("open(", "0.0.0.0", "import urllib", "import requests", "create_connection", ".connect(", "connect_ex"):
 			self.assertNotIn(forbidden, code, forbidden)
+
+	def test_it_imports_only_what_every_supported_nvda_ships(self):
+		# NVDA ships part of the standard library, and which part depends on the version: NVDA
+		# 2026.1 has no "secrets", and 0.1.2 failed to load there. These are modules NVDA's own
+		# code imports. Add to this list only after checking the oldest supported NVDA.
+		allowed = {"json", "os", "queue", "re", "socket", "threading", "time"}
+		with open(bridgeModule.__file__, encoding="utf-8") as source:
+			tree = ast.parse(source.read())
+		imported = set()
+		for node in ast.walk(tree):
+			if isinstance(node, ast.Import):
+				imported.update(alias.name.split(".")[0] for alias in node.names)
+			elif isinstance(node, ast.ImportFrom):
+				imported.add((node.module or "").split(".")[0])
+		self.assertEqual(imported - allowed, set())
+
+	def test_codes_are_compared_whole(self):
+		same = bridgeModule.sameBytes
+		self.assertTrue(same(b"Bearer ABC", b"Bearer ABC"))
+		for other in (b"", b"Bearer AB", b"Bearer ABCD", b"Bearer ABX", b"bearer ABC"):
+			self.assertFalse(same(other, b"Bearer ABC"), other)
+
+	def test_a_request_that_is_not_http_or_is_too_long_gets_no_answer(self):
+		import socket as sockets
+
+		for payload in (b"hello\r\n\r\n", b"GET /speech HTTP/1.1\r\nX: " + b"a" * (bridgeModule.MAX_HEAD + 10)):
+			probe = sockets.create_connection(("127.0.0.1", self.bridge.port), timeout=5)
+			try:
+				probe.sendall(payload)
+				try:
+					self.assertEqual(probe.recv(100), b"")
+				except ConnectionError:
+					pass  # closed on us: also no answer
+			finally:
+				probe.close()
+		self.assertEqual(self.ask(self.authorised()).status, 200)  # and it still serves
 
 
 if __name__ == "__main__":

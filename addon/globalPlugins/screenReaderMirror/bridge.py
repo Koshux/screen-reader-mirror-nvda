@@ -5,8 +5,13 @@
 
 """Serves what NVDA says to the Screen Reader Mirror browser extension on this computer.
 
-This module uses only Python's standard library and knows nothing about NVDA, so it can be
-tested on its own. It speaks the protocol of SPEC-010 in the screen-reader-mirror project:
+This module knows nothing about NVDA, so it can be tested on its own. It imports only modules
+that NVDA itself uses (see ALLOWED in the tests): NVDA ships the part of Python's standard
+library it needs, not all of it, and which part differs between NVDA versions. NVDA 2026.1 has
+no ``secrets``, for one. So the small web server here is written on a plain socket, and nothing
+is imported from ``http``, ``secrets``, or ``hmac``.
+
+It speaks the protocol of SPEC-010 in the screen-reader-mirror project:
 
 * it listens on 127.0.0.1 only, on a port the system picks, and makes no outgoing connection;
 * it answers one request, ``GET /speech``, and only when the request comes from a browser
@@ -18,14 +23,13 @@ tested on its own. It speaks the protocol of SPEC-010 in the screen-reader-mirro
 * nothing is written to disk, and nothing said before a client connected is sent to it.
 """
 
-import hmac
 import json
+import os
 import queue
 import re
-import secrets
+import socket
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 32 characters, none easily confused
 CODE_LENGTH = 16  # 80 random bits
@@ -38,9 +42,34 @@ MAX_QUEUED = 500
 EXTENSION_ORIGIN = re.compile(r"^chrome-extension://[a-p]{32}$")
 
 
+#: The longest request head that is read. A real one is a few hundred bytes.
+MAX_HEAD = 16384
+#: How long a connection may take to send its request.
+HEAD_SECONDS = 10
+REASONS = {
+	200: "OK",
+	204: "No Content",
+	400: "Bad Request",
+	401: "Unauthorized",
+	403: "Forbidden",
+	404: "Not Found",
+	405: "Method Not Allowed",
+	429: "Too Many Requests",
+}
+
+
 def newCode():
-	"""A pairing code: 16 characters from 80 random bits."""
-	return "".join(secrets.choice(ALPHABET) for _ in range(CODE_LENGTH))
+	"""A pairing code: 16 characters from 80 random bits, from the system's random source."""
+	# 256 is a multiple of the alphabet's 32, so every character is equally likely.
+	return "".join(ALPHABET[byte % len(ALPHABET)] for byte in os.urandom(CODE_LENGTH))
+
+
+def sameBytes(given, wanted):
+	"""Compares in a time that does not depend on where the two differ."""
+	difference = len(given) ^ len(wanted)
+	for index in range(len(wanted)):
+		difference |= wanted[index] ^ (given[index] if index < len(given) else 0)
+	return difference == 0
 
 
 class Bridge:
@@ -56,7 +85,7 @@ class Bridge:
 		self._lock = threading.Lock()
 		self._failures = 0
 		self._lockedUntil = 0.0
-		self._server = None
+		self._listener = None
 		self._thread = None
 		self._stopped = threading.Event()
 
@@ -70,17 +99,21 @@ class Bridge:
 		with self._lock:
 			return len(self._clients)
 
+	@property
+	def address(self):
+		"""The address it listens on, or None when stopped."""
+		return self._listener.getsockname()[0] if self._listener is not None else None
+
 	def start(self):
-		bridge = self
-
-		class Handler(_Handler):
-			owner = bridge
-
+		listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 		# 127.0.0.1 only: not reachable from another machine.
-		self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-		self._server.daemon_threads = True
-		self.port = self._server.server_address[1]
-		self._thread = threading.Thread(target=self._server.serve_forever, name="screenReaderMirrorBridge", daemon=True)
+		listener.bind(("127.0.0.1", 0))
+		listener.listen(8)
+		# So the loop below notices a stop without a connection arriving.
+		listener.settimeout(0.5)
+		self._listener = listener
+		self.port = listener.getsockname()[1]
+		self._thread = threading.Thread(target=self._accept, args=(listener,), name="screenReaderMirrorBridge", daemon=True)
 		self._thread.start()
 
 	def stop(self):
@@ -90,10 +123,40 @@ class Bridge:
 			self._clients.clear()
 		for client in clients:
 			client.put(None)
-		if self._server is not None:
-			self._server.shutdown()
-			self._server.server_close()
-			self._server = None
+		listener, self._listener = self._listener, None
+		if listener is not None:
+			try:
+				listener.close()
+			except OSError:
+				pass
+		if self._thread is not None and self._thread is not threading.current_thread():
+			self._thread.join(2)
+		self._thread = None
+
+	def _accept(self, listener):
+		while not self._stopped.is_set():
+			try:
+				connection, _address = listener.accept()
+			except socket.timeout:
+				continue
+			except OSError:
+				return  # closed by stop
+			threading.Thread(target=self._serve, args=(connection,), name="screenReaderMirrorClient", daemon=True).start()
+
+	def _serve(self, connection):
+		try:
+			connection.settimeout(HEAD_SECONDS)
+			request = _readRequest(connection)
+			if request is not None:
+				connection.settimeout(None)
+				_Handler(self, connection, *request).handle()
+		except (ConnectionError, OSError):
+			pass  # the panel went away
+		finally:
+			try:
+				connection.close()
+			except OSError:
+				pass
 
 	def say(self, parts):
 		"""Send one thing the screen reader said to every connected client.
@@ -127,7 +190,7 @@ class Bridge:
 				return 429
 			given = (authorization or "").encode("utf-8")
 			wanted = ("Bearer " + self.code).encode("utf-8")
-			if hmac.compare_digest(given, wanted):
+			if sameBytes(given, wanted):
 				self._failures = 0
 				return 200
 			self._failures += 1
@@ -147,33 +210,69 @@ class Bridge:
 			self._clients.discard(client)
 
 
-class _Handler(BaseHTTPRequestHandler):
-	owner = None  # set by Bridge.start
-	protocol_version = "HTTP/1.1"
+def _readRequest(connection):
+	"""Reads a request's first line and headers. @return: (method, path, headers), or None."""
+	data = b""
+	while b"\r\n\r\n" not in data:
+		if len(data) > MAX_HEAD:
+			return None
+		chunk = connection.recv(4096)
+		if not chunk:
+			return None
+		data += chunk
+	lines = data.split(b"\r\n\r\n", 1)[0].decode("latin-1").split("\r\n")
+	first = lines[0].split(" ")
+	if len(first) != 3 or not first[2].startswith("HTTP/"):
+		return None
+	headers = {}
+	for line in lines[1:]:
+		name, separator, value = line.partition(":")
+		if separator:
+			headers[name.strip().lower()] = value.strip()
+	return first[0].upper(), first[1], headers
 
-	def log_message(self, format, *args):  # noqa: A002
-		pass  # nothing is logged: requests carry the pairing code
+
+class _Handler:
+	"""Answers one request. Header names are in lower case."""
+
+	def __init__(self, owner, connection, method, path, headers):
+		self.owner = owner
+		self.connection = connection
+		self.method = method
+		self.path = path
+		self.headers = headers
+
+	def handle(self):
+		if self.method == "OPTIONS":
+			self._options()
+		elif self.method == "GET":
+			self._get()
+		else:
+			origin = self._gate()
+			if origin is not None:
+				self._deny(405, "method", origin)
+
+	def _head(self, status, headers):
+		lines = ["HTTP/1.1 %d %s" % (status, REASONS.get(status, ""))]
+		lines += ["%s: %s" % header for header in headers]
+		lines.append("Connection: close")
+		self.connection.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
 
 	def _deny(self, status, reason, origin=None):
 		body = json.dumps({"error": reason}).encode("utf-8")
-		self.send_response(status)
-		self.send_header("Content-Type", "application/json")
-		self.send_header("Cache-Control", "no-store")
-		self.send_header("Content-Length", str(len(body)))
-		self.send_header("Connection", "close")
+		headers = [("Content-Type", "application/json"), ("Cache-Control", "no-store"), ("Content-Length", str(len(body)))]
 		if origin:
-			self.send_header("Access-Control-Allow-Origin", origin)
-		self.end_headers()
-		self.wfile.write(body)
-		self.close_connection = True
+			headers.append(("Access-Control-Allow-Origin", origin))
+		self._head(status, headers)
+		self.connection.sendall(body)
 
 	def _gate(self):
 		"""Checks every request must pass. @return: the extension's origin, or None when refused."""
 		bridge = self.owner
-		origin = self.headers.get("Origin") or ""
+		origin = self.headers.get("origin") or ""
 		fromExtension = bool(EXTENSION_ORIGIN.match(origin))
 		# A page whose name was pointed at this machine sends its own name here.
-		if self.headers.get("Host") != "127.0.0.1:%d" % bridge.port:
+		if self.headers.get("host") != "127.0.0.1:%d" % bridge.port:
 			self._deny(403, "host", origin if fromExtension else None)
 			return None
 		if not fromExtension:
@@ -184,42 +283,40 @@ class _Handler(BaseHTTPRequestHandler):
 			return None
 		return origin
 
-	def do_OPTIONS(self):
+	def _options(self):
 		origin = self._gate()
 		if origin is None:
 			return
-		self.send_response(204)
-		self.send_header("Access-Control-Allow-Origin", origin)
-		self.send_header("Access-Control-Allow-Headers", "authorization")
-		self.send_header("Access-Control-Allow-Methods", "GET")
-		self.send_header("Access-Control-Max-Age", "600")
-		self.send_header("Content-Length", "0")
-		self.end_headers()
+		self._head(
+			204,
+			[
+				("Access-Control-Allow-Origin", origin),
+				("Access-Control-Allow-Headers", "authorization"),
+				("Access-Control-Allow-Methods", "GET"),
+				("Access-Control-Max-Age", "600"),
+				("Content-Length", "0"),
+			],
+		)
 
-	def do_POST(self):
-		origin = self._gate()
-		if origin is not None:
-			self._deny(405, "method", origin)
-
-	do_PUT = do_DELETE = do_PATCH = do_POST
-
-	def do_GET(self):
+	def _get(self):
 		bridge = self.owner
 		origin = self._gate()
 		if origin is None:
 			return
-		status = bridge._check(self.headers.get("Authorization"))
+		status = bridge._check(self.headers.get("authorization"))
 		if status != 200:
 			self._deny(status, "locked" if status == 429 else "code", origin)
 			return
-		self.send_response(200)
-		self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-		self.send_header("Cache-Control", "no-store")
-		self.send_header("X-Content-Type-Options", "nosniff")
-		self.send_header("Access-Control-Allow-Origin", origin)
-		self.send_header("Connection", "close")
-		self.end_headers()
-		self.close_connection = True
+		# No length: the stream ends when the connection closes.
+		self._head(
+			200,
+			[
+				("Content-Type", "application/x-ndjson; charset=utf-8"),
+				("Cache-Control", "no-store"),
+				("X-Content-Type-Options", "nosniff"),
+				("Access-Control-Allow-Origin", origin),
+			],
+		)
 		client = bridge._addClient()
 		try:
 			self._write({"type": "hello", "nvda": bridge.version})
@@ -231,11 +328,8 @@ class _Handler(BaseHTTPRequestHandler):
 				if message is None:
 					break
 				self._write(message)
-		except (ConnectionError, OSError):
-			pass  # the panel went away
 		finally:
 			bridge._removeClient(client)
 
 	def _write(self, message):
-		self.wfile.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
-		self.wfile.flush()
+		self.connection.sendall((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
