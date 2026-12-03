@@ -14,6 +14,7 @@ Choosing the item again stops it. The bridge also stops when NVDA exits.
 import addonHandler
 import api
 import buildVersion
+import controlTypes
 import globalPluginHandler
 import globalVars
 import gui
@@ -23,6 +24,7 @@ from logHandler import log
 from scriptHandler import script
 from speech import extensions as speechExtensions
 
+from .about import Tracker
 from .bridge import Bridge
 
 addonHandler.initTranslation()
@@ -36,6 +38,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		super().__init__()
 		self._bridge = None
 		self._menuItem = None
+		#: The object under the mouse, only while NVDA is handling a mouse move.
+		self._mouseObject = None
+		self._tracker = Tracker(
+			isDocument=lambda obj: obj.role == controlTypes.Role.DOCUMENT,
+			valueOf=lambda obj: obj.value,
+		)
 		# On secure screens (sign-in, UAC) the add-on does nothing at all.
 		if globalVars.appArgs.secure:
 			return
@@ -56,6 +64,18 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				log.debugWarning("Could not remove the Screen Reader Mirror menu item", exc_info=True)
 			self._menuItem = None
 		super().terminate()
+
+	def event_mouseMove(self, obj, nextHandler, x, y):
+		"""NVDA offers a mouse move to add-ons first, and speaks about it inside nextHandler.
+
+		So what is said during that call is about the object under the mouse, and everything
+		else is about the object with the focus.
+		"""
+		self._mouseObject = obj
+		try:
+			nextHandler()
+		finally:
+			self._mouseObject = None
 
 	def _onMenu(self, event):
 		wx.CallAfter(self._toggle, True)
@@ -108,7 +128,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			ui.message(_("Screen Reader Mirror started. The pairing code is on the clipboard."))
 
 	def _start(self):
-		self._bridge = Bridge(version=buildVersion.version)
+		self._bridge = Bridge(version=buildVersion.version, addon=_ownVersion())
 		self._bridge.start()
 		speechExtensions.pre_speech.register(self._onSpeech)
 
@@ -117,6 +137,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return
 		speechExtensions.pre_speech.unregister(self._onSpeech)
 		bridge, self._bridge = self._bridge, None
+		self._tracker.forget()
 		try:
 			bridge.stop()
 		except Exception:
@@ -128,6 +149,27 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if bridge is None or not speechSequence:
 			return
 		try:
-			bridge.say([item for item in speechSequence if isinstance(item, str)])
+			bridge.say([item for item in speechSequence if isinstance(item, str)], self._about(bridge))
 		except Exception:
 			log.debugWarning("Screen Reader Mirror could not pass on speech", exc_info=True)
+
+	def _about(self, bridge):
+		"""One word for what NVDA is reading now, or None. Never raises, and logs nothing about it."""
+		try:
+			origins = bridge.origins
+			if not origins:
+				return None  # nobody is listening: no work is done
+			obj = self._mouseObject
+			if obj is None:
+				obj = api.getFocusObject()
+			return self._tracker.about(obj, origins)
+		except Exception:
+			return None
+
+
+def _ownVersion():
+	"""This add-on's version from its manifest, or None."""
+	try:
+		return str(addonHandler.getCodeAddon().manifest["version"])
+	except Exception:
+		return None

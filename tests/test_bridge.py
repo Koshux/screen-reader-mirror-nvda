@@ -19,7 +19,7 @@ EXTENSION = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
 class BridgeTest(unittest.TestCase):
 	def setUp(self):
 		self.now = 1000.0
-		self.bridge = Bridge(version="2026.3.1", clock=lambda: self.now, pingSeconds=0.2)
+		self.bridge = Bridge(version="2026.3.1", clock=lambda: self.now, pingSeconds=0.2, addon="0.2.0")
 		self.bridge.start()
 		self.connections = []
 
@@ -61,8 +61,9 @@ class BridgeTest(unittest.TestCase):
 		self.assertEqual(response.status, 200)
 		self.assertEqual(response.getheader("Access-Control-Allow-Origin"), EXTENSION)
 		self.assertEqual(response.getheader("Cache-Control"), "no-store")
-		self.assertEqual(json.loads(response.readline()), {"type": "hello", "nvda": "2026.3.1"})
+		self.assertEqual(json.loads(response.readline()), {"type": "hello", "nvda": "2026.3.1", "addon": "0.2.0", "about": True})
 		self.waitForClients(1)
+		self.assertEqual(self.bridge.origins, frozenset([EXTENSION]))
 		self.bridge.say(["heading", "level 1", "Café ünï"])
 		self.bridge.say([])  # nothing spoken: not sent
 		self.bridge.say(["", ""])  # empty strings are not spoken by NVDA: not sent
@@ -70,6 +71,45 @@ class BridgeTest(unittest.TestCase):
 		self.assertEqual(json.loads(response.readline()), {"type": "speech", "parts": ["heading", "level 1", "Café ünï"]})
 		self.assertEqual(json.loads(response.readline()), {"type": "speech", "parts": ["button", "Accept"]})
 		self.assertEqual(json.loads(response.readline()), {"type": "ping"})  # quiet: a ping follows
+
+	def test_what_the_words_were_about_is_one_of_three_words_or_left_out(self):
+		response = self.ask(self.authorised())
+		response.readline()
+		self.waitForClients(1)
+		for about in ("tool", "web", "other"):
+			self.bridge.say(["x"], about)
+			self.assertEqual(json.loads(response.readline()), {"type": "speech", "parts": ["x"], "about": about})
+		# Anything else, an address above all, is never passed on.
+		for about in (None, "", "page", "chrome-extension://abcdefghijklmnopabcdefghijklmnop/panel.html", 3, ["tool"]):
+			self.bridge.say(["y"], about)
+			self.assertEqual(json.loads(response.readline()), {"type": "speech", "parts": ["y"]})
+
+	def test_every_message_has_only_the_known_fields(self):
+		response = self.ask(self.authorised())
+		seen = [json.loads(response.readline())]
+		self.waitForClients(1)
+		self.bridge.say(["a"], "web")
+		self.bridge.say(["b"])
+		seen += [json.loads(response.readline()) for _ in range(3)]  # two speech, then a ping
+		fields = {"hello": {"type", "nvda", "addon", "about"}, "speech": {"type", "parts", "about"}, "ping": {"type"}}
+		self.assertEqual({message["type"] for message in seen}, set(fields))
+		for message in seen:
+			self.assertLessEqual(set(message), fields[message["type"]], message)
+
+	def test_an_origin_counts_only_while_its_client_is_connected(self):
+		self.assertEqual(self.bridge.origins, frozenset())
+		response = self.ask(self.authorised())
+		response.readline()
+		self.waitForClients(1)
+		self.assertEqual(self.bridge.origins, frozenset([EXTENSION]))
+		response.close()  # the response holds the socket too
+		self.connections.pop().close()
+		for _ in range(300):
+			self.bridge.say(["still there?"])  # a write to a closed connection ends that client
+			if self.bridge.clientCount == 0:
+				break
+			time.sleep(0.01)
+		self.assertEqual(self.bridge.origins, frozenset())
 
 	def test_refusals(self):
 		code = self.bridge.code
@@ -128,14 +168,16 @@ class BridgeTest(unittest.TestCase):
 		# 2026.1 has no "secrets", and 0.1.2 failed to load there. These are modules NVDA's own
 		# code imports. Add to this list only after checking the oldest supported NVDA.
 		allowed = {"json", "os", "queue", "re", "socket", "threading", "time"}
-		with open(bridgeModule.__file__, encoding="utf-8") as source:
-			tree = ast.parse(source.read())
 		imported = set()
-		for node in ast.walk(tree):
-			if isinstance(node, ast.Import):
-				imported.update(alias.name.split(".")[0] for alias in node.names)
-			elif isinstance(node, ast.ImportFrom):
-				imported.add((node.module or "").split(".")[0])
+		folder = os.path.dirname(bridgeModule.__file__)
+		for name in ("bridge.py", "about.py"):
+			with open(os.path.join(folder, name), encoding="utf-8") as source:
+				tree = ast.parse(source.read())
+			for node in ast.walk(tree):
+				if isinstance(node, ast.Import):
+					imported.update(alias.name.split(".")[0] for alias in node.names)
+				elif isinstance(node, ast.ImportFrom):
+					imported.add((node.module or "").split(".")[0])
 		self.assertEqual(imported - allowed, set())
 
 	def test_codes_are_compared_whole(self):

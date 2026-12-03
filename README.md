@@ -19,7 +19,7 @@ run in NVDA yet.
 python build.py
 ```
 
-This writes `dist/screenReaderMirror-0.1.3.nvda-addon`. Open that file (or use NVDA menu, Tools,
+This writes `dist/screenReaderMirror-0.2.0.nvda-addon`. Open that file (or use NVDA menu, Tools,
 Add-on Store, Install from external source) and restart NVDA when asked. Needs NVDA 2026.1 or
 later.
 
@@ -45,6 +45,11 @@ A keyboard command can be assigned in NVDA's Input Gestures dialog, under Screen
   new each time it is started.
 - It passes on what NVDA is about to speak: the text only. That is everything NVDA says, in
   any program, including characters as you type them.
+- With each thing said it passes on one word for what NVDA was reading: `tool` (a page of the
+  connected extension itself), `web` (some other document that has an address), or `other`.
+  To choose the word it reads the address of the document NVDA is in, compares it with the
+  connected extension's own, and drops it. The address, the window's title, and the program's
+  name are never passed on, logged, or kept. When it cannot tell, it passes on no word.
 - It saves nothing and logs no speech. Nothing said before the panel connected is sent.
 - On secure screens (sign-in, UAC prompts) it does nothing.
 

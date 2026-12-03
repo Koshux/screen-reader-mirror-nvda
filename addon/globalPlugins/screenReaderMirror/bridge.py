@@ -20,6 +20,9 @@ It speaks the protocol of SPEC-010 in the screen-reader-mirror project:
 * after five wrong codes it refuses every request for a minute;
 * the answer is a stream of JSON lines: ``hello``, then ``speech`` for each thing said, and a
   ``ping`` every ten seconds;
+* a ``speech`` line may say what the words were about (SPEC-014): ``"about"`` is ``tool``,
+  ``web`` or ``other``, and is left out when that could not be told. Nothing else about where
+  the words came from is ever sent;
 * nothing is written to disk, and nothing said before a client connected is sent to it.
 """
 
@@ -46,6 +49,8 @@ EXTENSION_ORIGIN = re.compile(r"^chrome-extension://[a-p]{32}$")
 MAX_HEAD = 16384
 #: How long a connection may take to send its request.
 HEAD_SECONDS = 10
+#: The words a ``speech`` message may carry as ``about``. Anything else is left out.
+ABOUT = ("tool", "web", "other")
 REASONS = {
 	200: "OK",
 	204: "No Content",
@@ -75,13 +80,17 @@ def sameBytes(given, wanted):
 class Bridge:
 	"""The loopback server. Create it, call L{start}, pass speech to L{say}, call L{stop}."""
 
-	def __init__(self, version=None, code=None, clock=time.monotonic, pingSeconds=PING_SECONDS):
+	def __init__(self, version=None, code=None, clock=time.monotonic, pingSeconds=PING_SECONDS, addon=None):
 		self.version = version
+		#: This add-on's own version, told to the extension so it can say when a newer one exists.
+		self.addon = addon
 		self.code = code or newCode()
 		self.port = None
 		self._clock = clock
 		self._pingSeconds = pingSeconds
 		self._clients = set()
+		#: The origin of each connected client, by its queue.
+		self._origins = {}
 		self._lock = threading.Lock()
 		self._failures = 0
 		self._lockedUntil = 0.0
@@ -98,6 +107,12 @@ class Bridge:
 	def clientCount(self):
 		with self._lock:
 			return len(self._clients)
+
+	@property
+	def origins(self):
+		"""The origins of the extension pages connected now."""
+		with self._lock:
+			return frozenset(self._origins.values())
 
 	@property
 	def address(self):
@@ -121,6 +136,7 @@ class Bridge:
 		with self._lock:
 			clients = list(self._clients)
 			self._clients.clear()
+			self._origins.clear()
 		for client in clients:
 			client.put(None)
 		listener, self._listener = self._listener, None
@@ -158,10 +174,11 @@ class Bridge:
 			except OSError:
 				pass
 
-	def say(self, parts):
+	def say(self, parts, about=None):
 		"""Send one thing the screen reader said to every connected client.
 
 		@param parts: the spoken strings, in order.
+		@param about: what the words were about, one of L{ABOUT}, or None when not known.
 		Safe to call from any thread; it never blocks.
 		"""
 		# NVDA drops empty strings from a sequence before it speaks (they are in the sequence an
@@ -171,6 +188,8 @@ class Bridge:
 		if not parts:
 			return
 		message = {"type": "speech", "parts": parts}
+		if about in ABOUT:
+			message["about"] = about
 		with self._lock:
 			clients = list(self._clients)
 		for client in clients:
@@ -199,15 +218,22 @@ class Bridge:
 				self._lockedUntil = self._clock() + LOCK_SECONDS
 			return 401
 
-	def _addClient(self):
+	def _addClient(self, origin=None):
 		client = queue.Queue()
 		with self._lock:
 			self._clients.add(client)
+			if origin:
+				self._origins[client] = origin
 		return client
 
 	def _removeClient(self, client):
 		with self._lock:
 			self._clients.discard(client)
+			self._origins.pop(client, None)
+
+	def _hello(self):
+		"""The first line a client is sent."""
+		return {"type": "hello", "nvda": self.version, "addon": self.addon, "about": True}
 
 
 def _readRequest(connection):
@@ -317,9 +343,9 @@ class _Handler:
 				("Access-Control-Allow-Origin", origin),
 			],
 		)
-		client = bridge._addClient()
+		client = bridge._addClient(origin)
 		try:
-			self._write({"type": "hello", "nvda": bridge.version})
+			self._write(bridge._hello())
 			while not bridge._stopped.is_set():
 				try:
 					message = client.get(timeout=bridge._pingSeconds)
